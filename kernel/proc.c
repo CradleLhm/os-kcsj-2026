@@ -3,8 +3,12 @@
 #include "memlayout.h"
 #include "riscv.h"
 #include "spinlock.h"
+#include "sleeplock.h"
 #include "proc.h"
 #include "defs.h"
+#include "fs.h"
+#include "file.h"
+#include "fcntl.h"
 
 struct cpu cpus[NCPU];
 
@@ -143,6 +147,7 @@ found:
   // Set up new context to start executing at forkret,
   // which returns to user space.
   memset(&p->context, 0, sizeof(p->context));
+  memset(&p->vma, 0, sizeof(p->vma));
   p->context.ra = (uint64)forkret;
   p->context.sp = p->kstack + PGSIZE;
 
@@ -287,6 +292,14 @@ kfork(void)
 
   safestrcpy(np->name, p->name, sizeof(p->name));
 
+  // The child inherits the parent's mmap()ed regions.
+  for(i = 0; i < NVMA; i++){
+    if(p->vma[i].used){
+      np->vma[i] = p->vma[i];
+      filedup(np->vma[i].f);
+    }
+  }
+
   pid = np->pid;
 
   release(&np->lock);
@@ -327,6 +340,37 @@ kexit(int status)
 
   if(p == initproc)
     panic("init exiting");
+
+  // Write back and remove all mmap()ed regions, as if munmap had
+  // been called on each of them.
+  for(int i = 0; i < NVMA; i++){
+    struct vma *v = &p->vma[i];
+    if(!v->used)
+      continue;
+    if(v->flags & MAP_SHARED){
+      uint64 va;
+      for(va = v->addr; va < v->addr + v->len; va += PGSIZE){
+        pte_t *pte = walk(p->pagetable, va, 0);
+        if(pte != 0 && (*pte & PTE_V) && (*pte & PTE_W)){
+          uint64 pa = PTE2PA(*pte);
+          uint64 fileoff = va - v->addr + v->off;
+          begin_op();
+          ilock(v->f->ip);
+          if(fileoff < v->f->ip->size){
+            uint64 n = PGSIZE;
+            if(fileoff + n > v->f->ip->size)
+              n = v->f->ip->size - fileoff;
+            writei(v->f->ip, 0, pa, fileoff, n);
+          }
+          iunlock(v->f->ip);
+          end_op();
+        }
+      }
+    }
+    uvmunmap(p->pagetable, v->addr, v->len / PGSIZE, 1);
+    fileclose(v->f);
+    v->used = 0;
+  }
 
   // Close all open files.
   for(int fd = 0; fd < NOFILE; fd++){

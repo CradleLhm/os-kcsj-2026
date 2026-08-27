@@ -4,9 +4,12 @@
 #include "elf.h"
 #include "riscv.h"
 #include "defs.h"
+#include "fcntl.h"
 #include "spinlock.h"
+#include "sleeplock.h"
 #include "proc.h"
 #include "fs.h"
+#include "file.h"
 
 /*
  * the kernel's page table.
@@ -455,9 +458,40 @@ vmfault(pagetable_t pagetable, uint64 va, int read)
   uint64 mem;
   struct proc *p = myproc();
 
+  va = PGROUNDDOWN(va);
+
+  // Fault inside an mmap() region: allocate a page, fill it from the
+  // file, and map it with the VMA's permissions.
+  for(int i = 0; i < NVMA; i++){
+    struct vma *v = &p->vma[i];
+    if(v->used && va >= v->addr && va < v->addr + v->len){
+      int perm;
+      if(read && !(v->prot & PROT_READ))
+        return 0;
+      if(!read && !(v->prot & PROT_WRITE))
+        return 0;
+      mem = (uint64) kalloc();
+      if(mem == 0)
+        return 0;
+      memset((void*)mem, 0, PGSIZE);
+      begin_op();
+      ilock(v->f->ip);
+      readi(v->f->ip, 0, mem, va - v->addr + v->off, PGSIZE);
+      iunlock(v->f->ip);
+      end_op();
+      perm = PTE_U | PTE_R;
+      if(v->prot & PROT_WRITE)
+        perm |= PTE_W;
+      if(mappages(p->pagetable, va, PGSIZE, mem, perm) != 0){
+        kfree((void*)mem);
+        return 0;
+      }
+      return mem;
+    }
+  }
+
   if (va >= p->sz)
     return 0;
-  va = PGROUNDDOWN(va);
   if(ismapped(pagetable, va)) {
     return 0;
   }

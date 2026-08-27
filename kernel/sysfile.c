@@ -6,6 +6,7 @@
 
 #include "types.h"
 #include "riscv.h"
+#include "memlayout.h"
 #include "defs.h"
 #include "param.h"
 #include "stat.h"
@@ -298,6 +299,127 @@ create(char *path, short type, short major, short minor)
   iupdate(ip);
   iunlockput(ip);
   iunlockput(dp);
+  return 0;
+}
+
+// Map len bytes of the file referred to by fd into the process's
+// address space.  Lazy: physical pages are only allocated on demand
+// by vmfault().  Returns the mapped address or -1.
+uint64
+sys_mmap(void)
+{
+  uint64 addr, len, off, start;
+  int prot, flags, i;
+  struct proc *p = myproc();
+  struct file *f;
+  struct vma *v;
+
+  argaddr(0, &addr);
+  argaddr(1, &len);
+  argint(2, &prot);
+  argint(3, &flags);
+  if(argfd(4, 0, &f) < 0)
+    return (uint64)-1;
+  argaddr(5, &off);
+
+  if(addr != 0 || len == 0)
+    return (uint64)-1;
+  // A MAP_PRIVATE writable mapping of a read-only file is fine:
+  // the writes never reach the file.
+  if(f->writable == 0 && (prot & PROT_WRITE) && (flags & MAP_SHARED))
+    return (uint64)-1;
+
+  v = 0;
+  for(i = 0; i < NVMA; i++){
+    if(p->vma[i].used == 0){
+      v = &p->vma[i];
+      break;
+    }
+  }
+  if(v == 0)
+    return (uint64)-1;
+
+  // Place the mapping below TRAPFRAME, growing downward, safely
+  // above the end of the heap.
+  start = TRAPFRAME;
+  for(i = 0; i < NVMA; i++){
+    if(p->vma[i].used && p->vma[i].addr < start)
+      start = p->vma[i].addr;
+  }
+  start -= PGROUNDUP(len);
+  if(start <= p->sz)
+    return (uint64)-1;
+
+  v->used = 1;
+  v->addr = start;
+  v->len = PGROUNDUP(len);
+  v->prot = prot;
+  v->flags = flags;
+  v->f = f;
+  v->off = off;
+  filedup(f);
+  return start;
+}
+
+// Unmap the pages in [addr, addr+len).  MAP_SHARED pages are written
+// back to the file first.  It is not an error if the range is not
+// mapped.
+uint64
+sys_munmap(void)
+{
+  uint64 addr, len, end, va;
+  int i;
+  struct proc *p = myproc();
+  struct vma *v;
+
+  argaddr(0, &addr);
+  argaddr(1, &len);
+  end = addr + len;
+
+  for(i = 0; i < NVMA; i++){
+    v = &p->vma[i];
+    if(v->used && addr >= v->addr && addr < v->addr + v->len && end <= v->addr + v->len){
+      // Write back modified MAP_SHARED pages, clipped to the file's
+      // size so a partial last page does not extend the file.
+      if(v->flags & MAP_SHARED){
+        for(va = PGROUNDDOWN(addr); va < end; va += PGSIZE){
+          pte_t *pte = walk(p->pagetable, va, 0);
+          if(pte != 0 && (*pte & PTE_V) && (*pte & PTE_W)){
+            uint64 pa = PTE2PA(*pte);
+            uint64 fileoff = va - v->addr + v->off;
+            begin_op();
+            ilock(v->f->ip);
+            if(fileoff < v->f->ip->size){
+              uint64 n = PGSIZE;
+              if(fileoff + n > v->f->ip->size)
+                n = v->f->ip->size - fileoff;
+              writei(v->f->ip, 0, pa, fileoff, n);
+            }
+            iunlock(v->f->ip);
+            end_op();
+          }
+        }
+      }
+
+      // Unmap the pages.
+      uvmunmap(p->pagetable, PGROUNDDOWN(addr),
+               (PGROUNDUP(end) - PGROUNDDOWN(addr)) / PGSIZE, 1);
+
+      // Shrink or free the VMA.
+      if(PGROUNDDOWN(addr) <= v->addr && PGROUNDUP(end) >= v->addr + v->len){
+        v->used = 0;
+        fileclose(v->f);
+      } else if(addr == v->addr){
+        uint64 freed = PGROUNDUP(end) - v->addr;
+        v->addr += freed;
+        v->len -= freed;
+        v->off += freed;
+      } else {
+        v->len = addr - v->addr;
+      }
+      return 0;
+    }
+  }
   return 0;
 }
 

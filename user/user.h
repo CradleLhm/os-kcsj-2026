@@ -29,6 +29,8 @@ int getpid(void);
 char* sys_sbrk(int,int);
 int pause(int);
 int uptime(void);
+void* mmap(void*, uint, int, int, int, uint);
+int munmap(void*, uint);
 #ifdef LAB_NET
 int bind(uint16);
 int unbind(uint16);
