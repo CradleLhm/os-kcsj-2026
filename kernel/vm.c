@@ -117,6 +117,114 @@ walk(pagetable_t pagetable, uint64 va, int alloc)
   return &pagetable[PX(0, va)];
 }
 
+#ifdef LAB_PGTBL
+// Return the level-1 PTE for va if it is a megapage leaf, else 0.
+static pte_t*
+megapage_pte(pagetable_t pagetable, uint64 va)
+{
+  pte_t *pte = &pagetable[PX(2, va)];
+  pagetable_t l1;
+
+  if((*pte & PTE_V) == 0)
+    return 0;
+  l1 = (pagetable_t)PTE2PA(*pte);
+  pte = &l1[PX(1, va)];
+  if((*pte & PTE_V) == 0)
+    return 0;
+  if(PTE_LEAF(*pte))
+    return pte;
+  return 0;
+}
+
+// Walk to the level-1 PTE for va, allocating page-table pages on the
+// way when alloc is set.
+static pte_t*
+walkl1(pagetable_t pagetable, uint64 va, int alloc)
+{
+  pte_t *pte = &pagetable[PX(2, va)];
+
+  if((*pte & PTE_V) == 0){
+    if(!alloc || (pagetable = (pde_t*)kalloc()) == 0)
+      return 0;
+    memset(pagetable, 0, PGSIZE);
+    *pte = PA2PTE(pagetable) | PTE_V;
+  } else {
+    pagetable = (pagetable_t)PTE2PA(*pte);
+  }
+  return &pagetable[PX(1, va)];
+}
+
+// Map a 2MB megapage: a leaf PTE at level 1.
+int
+mapmegapage(pagetable_t pagetable, uint64 va, uint64 pa, int perm)
+{
+  pte_t *pte;
+
+  if(va % SUPERPGSIZE != 0 || pa % SUPERPGSIZE != 0)
+    panic("mapmegapage: not aligned");
+  pte = walkl1(pagetable, va, 1);
+  if(pte == 0)
+    return -1;
+  if(*pte & PTE_V)
+    panic("mapmegapage: remap");
+  *pte = PA2PTE(pa) | perm | PTE_V;
+  return 0;
+}
+
+// Split the megapage containing va into 512 ordinary pages, copying
+// the contents so the process keeps its data.  Returns the 2MB region
+// to the superpage pool.
+static void
+demote(pagetable_t pagetable, uint64 va)
+{
+  pte_t *mp = megapage_pte(pagetable, va);
+  pte_t *l2;
+  uint64 megapa;
+  int perm, i;
+
+  if(mp == 0)
+    panic("demote: not a megapage");
+  megapa = PTE2PA(*mp);
+  perm = PTE_FLAGS(*mp) & ~PTE_V;
+  l2 = (pte_t*)kalloc();
+  if(l2 == 0)
+    panic("demote: kalloc");
+  memset(l2, 0, PGSIZE);
+  for(i = 0; i < 512; i++){
+    char *page = kalloc();
+    if(page == 0)
+      panic("demote: out of memory");
+    memmove(page, (char*)(megapa + (uint64)i * PGSIZE), PGSIZE);
+    l2[i] = PA2PTE(page) | perm | PTE_V;
+  }
+  *mp = PA2PTE(l2) | PTE_V;
+  superfree((void*)megapa);
+}
+
+// Unmap and free all user pages below sz, handling megapages.
+static void
+unmap_user_pages(pagetable_t pagetable, uint64 sz)
+{
+  uint64 a = 0, end = PGROUNDUP(sz);
+
+  while(a < end){
+    pte_t *mp = megapage_pte(pagetable, a);
+    if(mp != 0){
+      superfree((void*)PTE2PA(*mp));
+      *mp = 0;
+      a += SUPERPGSIZE;
+      continue;
+    }
+    pte_t *pte = walk(pagetable, a, 0);
+    if(pte != 0 && (*pte & PTE_V)){
+      kfree((void*)PTE2PA(*pte));
+      *pte = 0;
+    }
+    a += PGSIZE;
+  }
+}
+#endif
+
 // Look up a virtual address, return the physical address,
 // or 0 if not mapped.
 // Can only be used to look up user pages.
@@ -128,6 +236,15 @@ walkaddr(pagetable_t pagetable, uint64 va)
 
   if(va >= MAXVA)
     return 0;
+
+#ifdef LAB_PGTBL
+  // Inside a megapage the low 21 bits of the VA are the offset.
+  if((pte = megapage_pte(pagetable, va)) != 0){
+    if((*pte & PTE_U) == 0)
+      return 0;
+    return PTE2PA(*pte) + (va & (SUPERPGSIZE - 1));
+  }
+#endif
 
   pte = walk(pagetable, va, 0);
   if(pte == 0)
@@ -142,9 +259,30 @@ walkaddr(pagetable_t pagetable, uint64 va)
 
 
 #if defined(LAB_PGTBL) || defined(SOL_MMAP) || defined(SOL_COW)
+static void
+vmprint_rec(pagetable_t pagetable, uint64 va, int depth)
+{
+  int i, d;
+
+  for(i = 0; i < 512; i++){
+    pte_t pte = pagetable[i];
+    uint64 childva;
+    if((pte & PTE_V) == 0)
+      continue;
+    childva = va | ((uint64)i << (PGSHIFT + 9 * (2 - depth)));
+    printf(" ");
+    for(d = 0; d < depth; d++)
+      printf(".. ");
+    printf("..%p: pte %p pa %p\n", (void*)childva, (void*)pte, (void*)PTE2PA(pte));
+    if((pte & (PTE_R|PTE_W|PTE_X)) == 0)
+      vmprint_rec((pagetable_t)PTE2PA(pte), childva, depth + 1);
+  }
+}
+
 void
 vmprint(pagetable_t pagetable) {
-  // your code here
+  printf("page table %p\n", pagetable);
+  vmprint_rec(pagetable, 0, 0);
 }
 #endif
 
@@ -245,30 +383,50 @@ uint64
 uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm)
 {
   char *mem;
-  uint64 a;
-  int sz;
+  uint64 a, limit;
 
   if(newsz < oldsz)
     return oldsz;
 
   oldsz = PGROUNDUP(oldsz);
-  for(a = oldsz; a < newsz; a += sz){
-    sz = PGSIZE;
+
+  // Ordinary pages fill the gap up to the next 2MB boundary.  When
+  // oldsz is already aligned, that boundary is 2MB further up.
+  limit = SUPERPGROUNDUP(oldsz);
+  if(limit == oldsz)
+    limit = oldsz + SUPERPGSIZE;
+  if(limit > newsz)
+    limit = newsz;
+  for(a = oldsz; a < limit; a += PGSIZE){
     mem = kalloc();
-    if(mem == 0){
-      uvmdealloc(pagetable, a, oldsz);
-      return 0;
-    }
+    if(mem == 0)
+      goto err;
 #ifndef LAB_SYSCALL
-    memset(mem, 0, sz);
- #endif
-    if(mappages(pagetable, a, sz, (uint64)mem, PTE_R|PTE_U|xperm) != 0){
+    memset(mem, 0, PGSIZE);
+#endif
+    if(mappages(pagetable, a, PGSIZE, (uint64)mem, PTE_R|PTE_U|xperm) != 0){
       kfree(mem);
-      uvmdealloc(pagetable, a, oldsz);
-      return 0;
+      goto err;
     }
   }
+
+  // Aligned 2MB spans become megapages (limit is 2MB-aligned here
+  // whenever the loop can run).
+  for(a = limit; a + SUPERPGSIZE <= newsz; a += SUPERPGSIZE){
+    mem = superalloc();
+    if(mem == 0)
+      goto err;
+    if(mapmegapage(pagetable, a, (uint64)mem, PTE_R|PTE_U|xperm) != 0){
+      superfree(mem);
+      goto err;
+    }
+    memset(mem, 0, SUPERPGSIZE);
+  }
   return newsz;
+
+ err:
+  uvmdealloc(pagetable, a, oldsz);
+  return 0;
 }
 
 // Deallocate user pages to bring the process size from oldsz to
@@ -278,12 +436,33 @@ uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm)
 uint64
 uvmdealloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz)
 {
+  uint64 a, end;
+
   if(newsz >= oldsz)
     return oldsz;
 
-  if(PGROUNDUP(newsz) < PGROUNDUP(oldsz)){
-    int npages = (PGROUNDUP(oldsz) - PGROUNDUP(newsz)) / PGSIZE;
-    uvmunmap(pagetable, PGROUNDUP(newsz), npages, 1);
+  a = PGROUNDDOWN(newsz);
+  end = PGROUNDUP(oldsz);
+  while(a < end){
+    pte_t *mp = megapage_pte(pagetable, a);
+    if(mp != 0){
+      uint64 s = a & ~(SUPERPGSIZE - 1);
+      if(s >= a && s + SUPERPGSIZE <= end){
+        // the whole megapage falls in the freed range
+        superfree((void*)PTE2PA(*mp));
+        *mp = 0;
+        a = s + SUPERPGSIZE;
+        continue;
+      }
+      // partial: split into ordinary pages, then free them one by one
+      demote(pagetable, s);
+    }
+    pte_t *pte = walk(pagetable, a, 0);
+    if(pte != 0 && (*pte & PTE_V)){
+      kfree((void*)PTE2PA(*pte));
+      *pte = 0;
+    }
+    a += PGSIZE;
   }
 
   return newsz;
@@ -316,7 +495,7 @@ void
 uvmfree(pagetable_t pagetable, uint64 sz)
 {
   if(sz > 0)
-    uvmunmap(pagetable, 0, PGROUNDUP(sz)/PGSIZE, 1);
+    unmap_user_pages(pagetable, sz);
   freewalk(pagetable);
 }
 
@@ -344,6 +523,20 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
     szinc = PGSIZE;
     pa = PTE2PA(*pte);
     flags = PTE_FLAGS(*pte);
+#ifdef LAB_PGTBL
+    // A child gets its own 2MB region; copy the whole megapage at once.
+    if(megapage_pte(old, i) != 0){
+      szinc = SUPERPGSIZE;
+      if((mem = superalloc()) == 0)
+        goto err;
+      memmove(mem, (char*)pa, SUPERPGSIZE);
+      if(mapmegapage(new, i, (uint64)mem, flags) != 0){
+        superfree(mem);
+        goto err;
+      }
+      continue;
+    }
+#endif
     if((mem = kalloc()) == 0)
       goto err;
     memmove(mem, (char*)pa, PGSIZE);
@@ -355,7 +548,11 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
   return 0;
 
  err:
+#ifdef LAB_PGTBL
+  unmap_user_pages(new, i);
+#else
   uvmunmap(new, 0, i / PGSIZE, 1);
+#endif
   return -1;
 }
 

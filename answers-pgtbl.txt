@@ -1,0 +1,47 @@
+Lab: page tables - answers
+
+1) print_pgtbl output (first 10 and last 10 pages of the pgtbltest
+   process; va / pte / pa / perm). Permission bits: V=valid(0), R=read(1),
+   W=write(2), X=execute(3), U=user(4), A=accessed(6), D=dirty(7).
+   Bits A and D are set by the hardware (QEMU), not by software.
+
+   va 0x0       perm 0x5B = V|R|X|U|A  text segment: the process's code,
+                executable, readable, user-accessible.
+   va 0x1000    perm 0x5B = V|R|X|U|A  text segment continues.
+   va 0x2000    perm 0x17 = V|R|W|U    data segment (writable, no X).
+   va 0x3000    perm 0x07 = V|R|W      the stack guard page: readable and
+                writable by the kernel but NOT user-accessible (no U), so
+                a runaway user stack faults instead of corrupting data.
+   va 0x4000    perm 0xD7 = V|R|W|U|A|D  the user stack page (the D bit is
+                set because the stack has been written).
+   va 0x3FFFFFD000 perm 0x13 = V|R|U    USYSCALL: the read-only page shared
+                with the kernel holding struct usyscall (the pid), used by
+                ugetpid() without a system call.
+   va 0x3FFFFFE000 perm 0xC7 = V|R|W|A|D  TRAPFRAME: p->trapframe, saved by
+                the trampoline on entry and restored on return.
+   va 0x3FFFFFF000 perm 0x4B = V|R|X|A    TRAMPOLINE: the trampoline code
+                page, mapped at the top of every user address space, no U.
+
+2) Which other xv6 system calls could be made faster using this shared
+   page?
+   Any system call whose result can be maintained by the kernel in the
+   shared read-only page. Obvious candidates: uptime() (the kernel could
+   refresh the ticks counter in the usyscall page on every timer tick, so
+   user code reads the clock with no trap), and getpid() which this lab
+   implements. Anything that depends on changing kernel state per call
+   (e.g., read/write) cannot use this trick.
+
+3) Every leaf page in the vmprint output:
+   0x0, 0x1000        text pages (see above), the top-level entry 0.
+   0x2000             data page.
+   0x3000             stack guard (PTE_W but no PTE_U).
+   0x4000             user stack.
+   0x3fffffd000       USYSCALL (read-only shared pid page).
+   0x3fffffe000       TRAPFRAME (kernel writes the saved registers here).
+   0x3ffffff000       TRAMPOLINE (PTE_R|PTE_X, no PTE_U, shared with the
+                      kernel page table).
+   These are exactly the pages print_pgtbl reports as valid (nonzero pte)
+   in its last-10-pages section (printed as 0xFFFFD000 etc., the same
+   addresses under MAXVA=0x4000000000); vmprint additionally shows the
+   tree structure: user pages hang off top-level entry 0, and the
+   USYSCALL/TRAPFRAME/TRAMPOLINE pages hang off top-level entry 255.
