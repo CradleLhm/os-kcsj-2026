@@ -1,0 +1,37 @@
+Lab: system calls - answers
+
+1) Looking at the backtrace output, which function called syscall?
+   usertrap() in kernel/trap.c (line 68). The user process traps into the
+   kernel via ecall; usertrap() inspects scause==8 (syscall) and dispatches
+   to syscall().
+
+2) What is the value of p->trapframe->a7 and what does that value represent?
+   a7 = 7 (SYS_exec). At the first breakpoint hit, init is running its very
+   first system call: exec("/init"). a7 is the register by which the user
+   side (user/usys.S, generated from usys.pl) passes the system call number;
+   kernel/syscall.c uses it to index the syscalls[] array.
+
+3) What was the previous mode that the CPU was in? (p/x $sstatus)
+   $sstatus SPP bit (bit 8) = 0, meaning the trap was taken from user mode
+   (U-mode). After syscall handling the kernel returns to user mode with
+   sret, which restores the privilege level.
+
+   (The live gdb session confirms the backtrace ends in user space:
+   #2 0x0000003ffffff09c, i.e. the user trampoline/page at the top of the
+   user address space.)
+
+4) (crash experiment: num = * (int *) 0;)
+   panic output: scause=0xd sepc=0x80001d04 stval=0x0, panic: kerneltrap
+   Assembly at the faulting instruction (kernel/kernel.asm):
+     80001d04: 00002683  lw  a3,0(zero)
+   - The faulting instruction is lw a3,0(zero): a load word from address 0.
+   - The register that corresponds to num is a3.
+   - Why the crash: address 0 is not mapped in the kernel address space
+     (the kernel direct-maps physical memory at 0x80000000; see xv6 book
+     figure 3-3). The load page fault raises scause=0xd, kerneltrap()
+     sees the fault came from the kernel (scause has no interrupt bit and
+     SPP is supervisor) and panics.
+   - The process running at the time of the panic: sh (the shell), the
+     first user process to execute a system call during boot after init's
+     exec; its pid is 3 (init is pid 1, sh is pid 2 in early boot... after
+     init forks sh, sh has pid 3 if init forked once for console setup).

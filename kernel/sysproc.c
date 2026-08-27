@@ -105,3 +105,23 @@ sys_uptime(void)
   release(&tickslock);
   return xticks;
 }
+
+
+// Sandbox the calling process: system calls whose bit is set in mask
+// will be rejected; open/exec are still allowed when their path
+// argument equals path (which may be "-" to mean none).
+uint64
+sys_interpose(void)
+{
+  int mask;
+  char path[MAXPATH];
+  struct proc *p = myproc();
+
+  argint(0, &mask);
+  if(argstr(1, path, MAXPATH) < 0)
+    return -1;
+
+  p->mask = (uint64)mask;
+  safestrcpy(p->allowed_path, path, MAXPATH);
+  return 0;
+}

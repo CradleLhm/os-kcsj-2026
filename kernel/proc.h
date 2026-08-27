@@ -91,6 +91,8 @@ struct proc {
   int killed;                  // If non-zero, have been killed
   int xstate;                  // Exit status to be returned to parent's wait
   int pid;                     // Process ID
+  uint64 mask;                 // sandbox: syscall numbers to reject
+  char allowed_path[MAXPATH];  // sandbox: path exception for open/exec
 
   // wait_lock must be held when using this:
   struct proc *parent;         // Parent process
