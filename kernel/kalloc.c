@@ -23,6 +23,33 @@ struct {
   struct run *freelist;
 } kmem;
 
+// Per-physical-page reference counts: how many user page tables
+// currently map the page.  Indexed by (pa - KERNBASE) / PGSIZE.
+struct {
+  struct spinlock lock;
+  int count[(PHYSTOP - KERNBASE) / PGSIZE];
+} refs;
+
+// Number of page-table references to the physical page pa.
+int
+krefcnt(void *pa)
+{
+  int n;
+  acquire(&refs.lock);
+  n = refs.count[((uint64)pa - KERNBASE) / PGSIZE];
+  release(&refs.lock);
+  return n;
+}
+
+// Add one reference (a fork() sharing the page).
+void
+kincref(void *pa)
+{
+  acquire(&refs.lock);
+  refs.count[((uint64)pa - KERNBASE) / PGSIZE]++;
+  release(&refs.lock);
+}
+
 void
 kinit()
 {
@@ -51,6 +78,17 @@ kfree(void *pa)
   if(((uint64)pa % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
     panic("kfree");
 
+  // If other page tables still reference this page, just drop one
+  // reference; the page stays in use and its contents stay intact.
+  acquire(&refs.lock);
+  if(refs.count[((uint64)pa - KERNBASE) / PGSIZE] > 1){
+    refs.count[((uint64)pa - KERNBASE) / PGSIZE]--;
+    release(&refs.lock);
+    return;
+  }
+  refs.count[((uint64)pa - KERNBASE) / PGSIZE] = 0;
+  release(&refs.lock);
+
   // Fill with junk to catch dangling refs.
   memset(pa, 1, PGSIZE);
 
@@ -76,7 +114,11 @@ kalloc(void)
     kmem.freelist = r->next;
   release(&kmem.lock);
 
-  if(r)
+  if(r){
     memset((char*)r, 5, PGSIZE); // fill with junk
+    acquire(&refs.lock);
+    refs.count[((uint64)r - KERNBASE) / PGSIZE] = 1;
+    release(&refs.lock);
+  }
   return (void*)r;
 }
