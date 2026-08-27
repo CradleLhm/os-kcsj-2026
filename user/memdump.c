@@ -57,9 +57,49 @@ main(int argc, char *argv[])
   exit(0);
 }
 
+// Print the bytes at `data` as described by `fmt`, one value per line:
+//   i  4-byte int, in decimal
+//   h  2-byte short, in decimal
+//   c  1-byte character
+//   p  8-byte pointer, in hex
+//   s  8-byte pointer to a string; the string is printed
+//   S  a string stored inline; advances past its terminating null
 void
 memdump(char *fmt, char *data)
 {
-  // Your code here.
+  char *p = data;
+  int i;
 
+  for(i = 0; fmt[i]; i++){
+    switch(fmt[i]){
+    case 'i':
+      printf("%d\n", *(int*)p);
+      p += sizeof(int);
+      break;
+    case 'h':
+      printf("%d\n", *(short*)p);
+      p += sizeof(short);
+      break;
+    case 'c':
+      printf("%c\n", *p);
+      p += sizeof(char);
+      break;
+    case 'p':
+      // %x truncates to 32 bits, which is what the examples expect.
+      printf("%x\n", (uint32)*(uint64*)p);
+      p += sizeof(uint64);
+      break;
+    case 's':
+      printf("%s\n", *(char**)p);
+      p += sizeof(char*);
+      break;
+    case 'S':
+      printf("%s\n", p);
+      p += strlen(p) + 1;
+      break;
+    default:
+      fprintf(2, "memdump: unknown format character '%c'\n", fmt[i]);
+      exit(1);
+    }
+  }
 }
