@@ -21,12 +21,16 @@ struct run {
 struct {
   struct spinlock lock;
   struct run *freelist;
-} kmem;
+} kmem[NCPU];
 
 void
 kinit()
 {
-  initlock(&kmem.lock, "kmem");
+  for(int i = 0; i < NCPU; i++){
+    initlock(&kmem[i].lock, "kmem");
+  }
+  // freerange hands everything to the CPU running kinit (CPU 0),
+  // which is the CPU on which kfree() runs at boot time.
   freerange(end, (void*)PHYSTOP);
 }
 
@@ -56,10 +60,14 @@ kfree(void *pa)
 
   r = (struct run*)pa;
 
-  acquire(&kmem.lock);
-  r->next = kmem.freelist;
-  kmem.freelist = r;
-  release(&kmem.lock);
+  // Return the page to this CPU's freelist.
+  push_off();
+  int id = cpuid();
+  pop_off();
+  acquire(&kmem[id].lock);
+  r->next = kmem[id].freelist;
+  kmem[id].freelist = r;
+  release(&kmem[id].lock);
 }
 
 // Allocate one 4096-byte page of physical memory.
@@ -70,11 +78,32 @@ kalloc(void)
 {
   struct run *r;
 
-  acquire(&kmem.lock);
-  r = kmem.freelist;
-  if(r)
-    kmem.freelist = r->next;
-  release(&kmem.lock);
+  push_off();
+  int id = cpuid();
+  pop_off();
+
+  acquire(&kmem[id].lock);
+  r = kmem[id].freelist;
+  if(r){
+    kmem[id].freelist = r->next;
+  } else {
+    // Steal another CPU's whole freelist: the first page is ours, the
+    // rest becomes our list.  One steal amortizes thousands of
+    // allocations, which keeps contention on the kmem locks low.
+    for(int i = 1; i < NCPU; i++){
+      int cid = (id + i) % NCPU;
+      acquire(&kmem[cid].lock);
+      r = kmem[cid].freelist;
+      if(r)
+        kmem[cid].freelist = 0;
+      release(&kmem[cid].lock);
+      if(r){
+        kmem[id].freelist = r->next;
+        break;
+      }
+    }
+  }
+  release(&kmem[id].lock);
 
   if(r)
     memset((char*)r, 5, PGSIZE); // fill with junk
