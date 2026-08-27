@@ -143,6 +143,11 @@ found:
   // Set up new context to start executing at forkret,
   // which returns to user space.
   memset(&p->context, 0, sizeof(p->context));
+  p->alarm_interval = 0;
+  p->alarm_saved_interval = 0;
+  p->alarm_handler = 0;
+  p->alarm_ticks = 0;
+  memset(&p->alarm_tf, 0, sizeof(p->alarm_tf));
   p->context.ra = (uint64)forkret;
   p->context.sp = p->kstack + PGSIZE;
 

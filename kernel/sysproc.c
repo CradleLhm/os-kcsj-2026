@@ -66,6 +66,8 @@ uint64
 sys_pause(void)
 {
   int n;
+
+  backtrace();
   uint ticks0;
 
   argint(0, &n);
@@ -104,4 +106,37 @@ sys_uptime(void)
   xticks = ticks;
   release(&tickslock);
   return xticks;
+}
+
+
+// Alarm: call p->alarm_handler every `ticks` timer ticks; ticks=0 disables.
+uint64
+sys_sigalarm(void)
+{
+  int ticks;
+  uint64 handler;
+  struct proc *p = myproc();
+
+  argint(0, &ticks);
+  argaddr(1, &handler);
+
+  p->alarm_interval = ticks;
+  p->alarm_saved_interval = ticks;
+  p->alarm_handler = handler;
+  p->alarm_ticks = 0;
+  return 0;
+}
+
+// Restore the saved trapframe so the interrupted code resumes untouched.
+// Re-arm the interval that was suspended while the handler ran, and
+// return the interrupted a0 so the handler's return value is transparent.
+uint64
+sys_sigreturn(void)
+{
+  struct proc *p = myproc();
+
+  memmove(p->trapframe, &p->alarm_tf, sizeof(struct trapframe));
+  p->alarm_interval = p->alarm_saved_interval;
+  p->alarm_ticks = 0;
+  return p->trapframe->a0;
 }

@@ -1,0 +1,41 @@
+Lab: traps - answers (based on user/call.asm)
+
+1) Which registers contain arguments to functions? Which register holds
+   13 in main's call to printf?
+   RISC-V passes the first eight integer arguments in a0-a7.
+   In main's call to printf("%d %d\n", f(8)+1, 13): the format string is
+   in a0, the first value (f(8)+1 = 12) in a1, and 13 is loaded into a2
+   by "li a2,13" (call.asm, main+0x8).
+
+2) Where is the call to f in the assembly code for main? Where is the
+   call to g?
+   There are none: the compiler inlined both. f(8) is g(8) = 8+3, and
+   f(8)+1 = 12 is computed at compile time; main simply executes
+   "li a1,12" (call.asm, main+0xa). f and g still exist as standalone
+   functions in call.asm (g at 0x0, f at 0xe), but main never calls them.
+
+3) At what address is the function printf located?
+   0x706. Main calls it with "jal 706 <printf>" (call.asm, main+0x14).
+
+4) What value is in register ra just after the jalr to printf in main?
+   0x34: the address of the instruction immediately following the call
+   (the "li a0,0" that loads the argument for exit). This is how printf
+   knows where to return.
+
+5) Run: unsigned int i = 0x00646c72;
+   printf("H%x Wo%s", 57616, (char *) &i);  What is the output?
+   57616 = 0xE110, printed by %x as "e110". i = 0x00646c72 stored
+   little-endian is the bytes 72 6c 64 00, i.e. the NUL-terminated
+   string "rld". So the output is:  He110 World
+   On a big-endian machine the same output would require the bytes to
+   appear in memory as 72 6c 64 00, so i would be set to 0x726c6400.
+   57616 would NOT change: it is an integer value passed in a register,
+   not bytes read from memory.
+
+6) printf("x=%d y=%d", 3); — what is printed after 'y=' and why?
+   The value is undefined: xv6's printf does not know how many arguments
+   the format string really consumes, so for the second %d it reads the
+   next argument register (a2) even though main never initialized it.
+   y is therefore whatever value happens to be in a2 — leftover garbage
+   from earlier computation, not a specific value. (On gcc/riscv here it
+   would print whatever happened to be in a2 when printf was called.)

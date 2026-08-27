@@ -81,8 +81,24 @@ usertrap(void)
     kexit(-1);
 
   // give up the CPU if this is a timer interrupt.
-  if(which_dev == 2)
+  if(which_dev == 2){
+    // Timer interrupt: count down the process's alarm interval and
+    // redirect it to its alarm handler when the interval expires.
+    if(p->alarm_interval > 0){
+      p->alarm_ticks++;
+      if(p->alarm_ticks >= p->alarm_interval){
+        p->alarm_ticks = 0;
+        memmove(&p->alarm_tf, p->trapframe, sizeof(struct trapframe));
+        p->trapframe->epc = p->alarm_handler;
+        // Suspend the interval while the handler runs, so a timer
+        // interrupt arriving inside the handler cannot re-trigger it.
+        // sys_sigreturn() restores the interval for periodic alarms.
+        p->alarm_saved_interval = p->alarm_interval;
+        p->alarm_interval = 0;
+      }
+    }
     yield();
+  }
 
   prepare_return();
 
