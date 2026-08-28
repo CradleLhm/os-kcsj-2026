@@ -19,10 +19,40 @@ static uint8 host_mac[ETHADDR_LEN] = { 0x52, 0x55, 0x0a, 0x00, 0x02, 0x02 };
 
 static struct spinlock netlock;
 
+// Received UDP datagrams, queued per destination port.
+#define MAX_PKTS 64
+#define MAX_BOUND 16
+struct pktq {
+  int used;
+  short dport;     // destination port (host order)
+  uint32 src;      // source IP (host order)
+  short sport;     // source port (host order)
+  char *buf;       // the full ethernet/IP/UDP buffer
+  int len;         // UDP payload length
+  uint64 seq;      // arrival order
+};
+static struct {
+  struct pktq pkts[MAX_PKTS];
+  uint64 next_seq;
+} rxq;
+static int bound_ports[MAX_BOUND];
+
 void
 netinit(void)
 {
   initlock(&netlock, "netlock");
+  memset(&rxq, 0, sizeof(rxq));
+  memset(bound_ports, 0, sizeof(bound_ports));
+}
+
+static int
+is_bound(int port)
+{
+  for(int i = 0; i < MAX_BOUND; i++){
+    if(bound_ports[i] == port)
+      return 1;
+  }
+  return 0;
 }
 
 
@@ -34,10 +64,23 @@ netinit(void)
 uint64
 sys_bind(void)
 {
-  //
-  // Your code here.
-  //
+  int port;
 
+  argint(0, &port);
+
+  acquire(&netlock);
+  if(is_bound(port)){
+    release(&netlock);
+    return 0;
+  }
+  for(int i = 0; i < MAX_BOUND; i++){
+    if(bound_ports[i] == 0){
+      bound_ports[i] = port;
+      release(&netlock);
+      return 0;
+    }
+  }
+  release(&netlock);
   return -1;
 }
 
@@ -49,10 +92,23 @@ sys_bind(void)
 uint64
 sys_unbind(void)
 {
-  //
-  // Optional: Your code here.
-  //
+  int port;
 
+  argint(0, &port);
+
+  acquire(&netlock);
+  for(int i = 0; i < MAX_BOUND; i++){
+    if(bound_ports[i] == port)
+      bound_ports[i] = 0;
+  }
+  // Drop queued datagrams for this port.
+  for(int i = 0; i < MAX_PKTS; i++){
+    if(rxq.pkts[i].used && rxq.pkts[i].dport == port){
+      kfree(rxq.pkts[i].buf);
+      rxq.pkts[i].used = 0;
+    }
+  }
+  release(&netlock);
   return 0;
 }
 
@@ -74,10 +130,52 @@ sys_unbind(void)
 uint64
 sys_recv(void)
 {
-  //
-  // Your code here.
-  //
-  return -1;
+  int dport, maxlen;
+  uint64 srcaddr, sportaddr, bufaddr;
+  struct proc *p = myproc();
+
+  argint(0, &dport);
+  argaddr(1, &srcaddr);
+  argaddr(2, &sportaddr);
+  argaddr(3, &bufaddr);
+  argint(4, &maxlen);
+
+  acquire(&netlock);
+  for(;;){
+    // The earliest queued datagram for dport.
+    int found = -1;
+    uint64 best = (uint64)-1;
+    for(int i = 0; i < MAX_PKTS; i++){
+      if(rxq.pkts[i].used && rxq.pkts[i].dport == dport && rxq.pkts[i].seq < best){
+        best = rxq.pkts[i].seq;
+        found = i;
+      }
+    }
+
+    if(found < 0){
+      // Nothing yet; wait for ip_rx() to wake us.
+      sleep(&rxq, &netlock);
+      continue;
+    }
+
+    struct pktq *q = &rxq.pkts[found];
+    struct eth *eth = (struct eth *)q->buf;
+    struct ip *ip = (struct ip *)(eth + 1);
+    struct udp *udp = (struct udp *)(ip + 1);
+    int n = q->len < maxlen ? q->len : maxlen;
+
+    if(copyout(p->pagetable, bufaddr, (char *)(udp + 1), n) < 0 ||
+       copyout(p->pagetable, srcaddr, (char *)&q->src, sizeof(q->src)) < 0 ||
+       copyout(p->pagetable, sportaddr, (char *)&q->sport, sizeof(q->sport)) < 0){
+      release(&netlock);
+      return -1;
+    }
+
+    kfree(q->buf);
+    q->used = 0;
+    release(&netlock);
+    return n;
+  }
 }
 
 // This code is lifted from FreeBSD's ping.c, and is copyright by the Regents
@@ -188,10 +286,43 @@ ip_rx(char *buf, int len)
     printf("ip_rx: received an IP packet\n");
   seen_ip = 1;
 
-  //
-  // Your code here.
-  //
-  
+  struct eth *eth = (struct eth *)buf;
+  struct ip *ip = (struct ip *)(eth + 1);
+  if(ip->ip_p != IPPROTO_UDP){
+    kfree(buf);
+    return;
+  }
+  struct udp *udp = (struct udp *)(ip + 1);
+  short dport = ntohs(udp->dport);
+  int paylen = ntohs(udp->ulen) - sizeof(struct udp);
+  if(paylen < 0 || paylen > len - (int)(sizeof(struct eth) + sizeof(struct ip) + sizeof(struct udp))){
+    kfree(buf);
+    return;
+  }
+
+  acquire(&netlock);
+  if(!is_bound(dport)){
+    release(&netlock);
+    kfree(buf);
+    return;
+  }
+  for(int i = 0; i < MAX_PKTS; i++){
+    if(rxq.pkts[i].used == 0){
+      rxq.pkts[i].used = 1;
+      rxq.pkts[i].dport = dport;
+      rxq.pkts[i].src = ntohl(ip->ip_src);
+      rxq.pkts[i].sport = ntohs(udp->sport);
+      rxq.pkts[i].buf = buf;   // ownership moves to the queue
+      rxq.pkts[i].len = paylen;
+      rxq.pkts[i].seq = rxq.next_seq++;
+      release(&netlock);
+      wakeup(&rxq);
+      return;
+    }
+  }
+  // Queue full.
+  release(&netlock);
+  kfree(buf);
 }
 
 //

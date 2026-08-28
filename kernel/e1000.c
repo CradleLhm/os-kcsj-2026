@@ -9,6 +9,7 @@
 
 #define TX_RING_SIZE 16
 static struct tx_desc tx_ring[TX_RING_SIZE] __attribute__((aligned(16)));
+static char *tx_mbufs[TX_RING_SIZE];  // buffers owned by the TX ring
 
 #define RX_RING_SIZE 16
 static struct rx_desc rx_ring[RX_RING_SIZE] __attribute__((aligned(16)));
@@ -93,32 +94,62 @@ e1000_init(uint32 *xregs)
 int
 e1000_transmit(char *buf, int len)
 {
-  //
-  // Your code here.
-  //
-  // buf contains an ethernet frame; program it into
-  // the TX descriptor ring so that the e1000 sends it. Stash
-  // a pointer so that it can be freed after send completes.
-  //
-  // return 0 on success.
-  // return -1 on failure (e.g., there is no descriptor available)
-  // so that the caller knows to free buf.
-  //
+  uint32 idx;
 
-  
+  acquire(&e1000_lock);
+
+  idx = regs[E1000_TDT];
+  // The descriptor is only usable once the device has reported the
+  // previous transmission done (DD bit).
+  if((tx_ring[idx].status & E1000_TXD_STAT_DD) == 0){
+    release(&e1000_lock);
+    return -1;
+  }
+
+  // The caller hands ownership of buf to the driver; free the buffer
+  // this descriptor was holding, but only now that the device reports
+  // the previous transmission done.
+  if(tx_mbufs[idx])
+    kfree(tx_mbufs[idx]);
+  tx_mbufs[idx] = buf;
+
+  tx_ring[idx].addr = (uint64)buf;
+  tx_ring[idx].length = len;
+  tx_ring[idx].cmd = E1000_TXD_CMD_RS | E1000_TXD_CMD_EOP;
+  tx_ring[idx].status = 0;
+  __sync_synchronize();
+
+  regs[E1000_TDT] = (idx + 1) % TX_RING_SIZE;
+
+  release(&e1000_lock);
   return 0;
 }
 
 static void
 e1000_recv(void)
 {
-  //
-  // Your code here.
-  //
-  // Check for packets that have arrived from the e1000
-  // Create and deliver a buf for each packet (using net_rx()).
-  //
+  uint32 idx;
+  char *buf;
+  char *fresh;
 
+  for(;;){
+    idx = (regs[E1000_RDT] + 1) % RX_RING_SIZE;
+    if((rx_ring[idx].status & E1000_RXD_STAT_DD) == 0)
+      break;
+
+    buf = (char*)rx_ring[idx].addr;
+    // net_rx() takes ownership of the buffer (and frees it).
+    net_rx(buf, rx_ring[idx].length);
+
+    // A fresh buffer for the next packet in this slot.
+    fresh = kalloc();
+    if(fresh == 0)
+      panic("e1000_recv: kalloc");
+    rx_ring[idx].addr = (uint64)fresh;
+    rx_ring[idx].status = 0;
+
+    regs[E1000_RDT] = idx;
+  }
 }
 
 void
